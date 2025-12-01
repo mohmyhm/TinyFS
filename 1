@@ -1,0 +1,285 @@
+
+#include "fs.h"
+#include "disk.h"
+
+#include <stdio.h>
+#include <stdbool.h>
+#include <string.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <unistd.h>
+
+// for the 8M file system
+#define TFS_MAGIC  0xc3450545
+
+#define NUM_BLOCKS 2048
+#define NUM_INODES 512 
+#define NUM_DENTRIES_PER_BLOCK 128
+
+#define INODES_PER_BLOCK   128
+#define POINTERS_PER_INODE 5
+#define POINTERS_PER_BLOCK 1024
+#define ROOT_DIR_BLOCK 5
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+
+
+
+#define BITS_PER_UINT 32
+
+// file type
+#define REGULAR 1
+#define DIR 2
+
+#define NUM_DIRECT_BLOCKS POINTERS_PER_INODE //new change
+
+#define NUM_INODE_BLOCKS (NUM_INODES / INODES_PER_BLOCK) //new change
+
+
+struct tfs_superblock {
+	int signature ; // Signature 
+	int num_blocks; // number of blocks; same as NUM_BLOCKS in this project
+	int num_inodes; // number of inodes; same as NUM_INODES in this project
+	int root_inode; // inode number of root directory ; use 1
+	unsigned int block_in_use[NUM_BLOCKS/BITS_PER_UINT];
+	unsigned int inode_in_use[NUM_INODES/BITS_PER_UINT];
+};
+
+struct tfs_dir_entry {
+	int valid; 
+	char fname[24];
+        int inum;
+};
+
+struct tfs_inode {
+	int in_use; // new change / for not use 0 , and 1 for in use
+	int type;
+	int size;
+	int direct[POINTERS_PER_INODE];
+	int indirect;
+};
+
+union tfs_block {
+	struct tfs_superblock super;
+	struct tfs_inode inode[INODES_PER_BLOCK];
+	struct tfs_dir_entry dentry[NUM_DENTRIES_PER_BLOCK]; 
+	int pointers[POINTERS_PER_BLOCK];
+	char data[DISK_BLOCK_SIZE];
+};
+
+
+void tfs_init(const char *disk_name) {// new change
+    // Initialize the disk
+    disk_init(disk_name, NUM_BLOCKS);
+
+    // Create and initialize the superblock
+    union tfs_block block;
+    memset(&block, 0, sizeof(block));
+    block.super.signature = TFS_MAGIC;
+    block.super.num_blocks = NUM_BLOCKS;
+    block.super.num_inodes = NUM_INODES;
+    block.super.root_inode = 1; // based on the handout
+
+    // Set the first inode (root directory) as in use
+    block.super.inode_in_use[0] = 1;
+
+    // Write the superblock to disk
+    disk_write(0, block.data);
+}// new change
+
+void tfs_debug() {
+    int i, j;
+    int b_in_use = 0;
+    int inodes_in_use = 0;
+
+    union tfs_block block;
+    disk_read(0, block.data);
+
+    // Check signature
+    printf("superblock:\n");
+    if(block.super.signature  == TFS_MAGIC)
+        printf("      signature is valid\n");
+    else
+        printf("      signature is invalid\n");
+
+    for(i = 0; i < NUM_BLOCKS; i++)
+        if(block.super.block_in_use[i/BITS_PER_UINT] & (1 << (i%BITS_PER_UINT)))
+            b_in_use++;
+    printf("      %d blocks in use \n", b_in_use);
+
+    // Reading the root directory block (assuming it immediately follows the inode blocks)
+    union tfs_block dir_block;
+    disk_read(NUM_INODE_BLOCKS + 1, dir_block.data); // Adjust this if the root directory is not exactly here
+
+    printf("      %d inodes in use\n", inodes_in_use);
+    for (i = 0; i < NUM_INODE_BLOCKS; i++) {
+        disk_read(i + 1, block.data);
+        for (j = 0; j < INODES_PER_BLOCK; j++) {
+            if (block.inode[j].in_use) {
+                inodes_in_use++;
+
+                // Find the filename corresponding to this inode
+                char *filename = NULL;
+                for (int k = 0; k < NUM_DENTRIES_PER_BLOCK; k++) {
+                    if (dir_block.dentry[k].valid && dir_block.dentry[k].inum == i * INODES_PER_BLOCK + j) {
+                        filename = dir_block.dentry[k].fname;
+                        break;
+                    }
+                }
+
+                printf("%s inode %d : \n      size: %d bytes\n      direct blocks:", filename ? filename : "unknown", i * INODES_PER_BLOCK + j, block.inode[j].size);
+
+		for (int k = 0; k < NUM_DIRECT_BLOCKS; k++) {
+                    if (block.inode[j].direct[k] != 0) {
+                        printf(" %d", block.inode[j].direct[k]);
+                    }
+                }
+                if (block.inode[j].indirect != 0) {
+                    printf("\n      indirect block: %d\n      indirect data blocks:", block.inode[j].indirect);
+                    union tfs_block indirect_block;
+                    disk_read(block.inode[j].indirect, indirect_block.data);
+                    for (int k = 0; k < POINTERS_PER_BLOCK; k++) {
+                        if (indirect_block.pointers[k] != 0) {
+                            printf(" %d", indirect_block.pointers[k]);
+                        }
+                    }
+                }
+                printf("\n");
+            }
+        }
+    }
+}
+
+
+int tfs_delete(const char *filename) {
+    printf("Attempting to delete file: %s\n", filename);
+    int inum = tfs_get_inumber(filename);
+    if (inum == 0) {
+        printf("File not found: %s\n", filename);
+        return 0;  // File not found
+    }
+    printf("Found inode number: %d\n", inum);
+
+    int inode_block_num = inum / INODES_PER_BLOCK + 1;
+    int inode_index = inum % INODES_PER_BLOCK;
+
+    union tfs_block inode_block;
+    disk_read(inode_block_num, inode_block.data);
+    struct tfs_inode *inode = &inode_block.inode[inode_index];
+
+    union tfs_block superblock;
+    disk_read(0, superblock.data);
+
+    // Release direct blocks
+    for (int i = 0; i < POINTERS_PER_INODE; i++) {
+        if (inode->direct[i] != 0) {
+            superblock.super.block_in_use[inode->direct[i] / BITS_PER_UINT] &= ~(1 << (inode->direct[i] % BITS_PER_UINT));
+            printf("Freed direct block: %d\n", inode->direct[i]);
+            inode->direct[i] = 0;
+        }
+    }
+
+    // Release indirect block
+    if (inode->indirect != 0) {
+        union tfs_block indirect_block;
+        disk_read(inode->indirect, indirect_block.data);
+        for (int i = 0; i < POINTERS_PER_BLOCK; i++) {
+            if (indirect_block.pointers[i] != 0) {
+                superblock.super.block_in_use[indirect_block.pointers[i] / BITS_PER_UINT] &= ~(1 << (indirect_block.pointers[i] % BITS_PER_UINT));
+                printf("Freed indirect block pointer: %d\n", indirect_block.pointers[i]);
+            }
+        }
+        superblock.super.block_in_use[inode->indirect / BITS_PER_UINT] &= ~(1 << (inode->indirect % BITS_PER_UINT));
+        printf("Freed indirect block: %d\n", inode->indirect);
+        inode->indirect = 0;
+    }
+
+    // Clear the inode usage
+    superblock.super.inode_in_use[inum / BITS_PER_UINT] &= ~(1 << (inum % BITS_PER_UINT));
+    printf("Cleared inode usage for inode: %d\n", inum);
+
+    // Write back the updated superblock and inode block
+    disk_write(0, superblock.data);
+    disk_write(inode_block_num, inode_block.data);
+
+    printf("Deleted file successfully: %s\n", filename);
+    return inum;  // Success
+}
+
+
+int tfs_get_inumber(const char *filename) {
+    printf("Searching for file: %s\n", filename);
+    union tfs_block block;
+    // Assuming root directory is at a specific block, adjust as necessary
+    disk_read(1, block.data);
+    for (int i = 0; i < NUM_DENTRIES_PER_BLOCK; i++) {
+        if (block.dentry[i].valid && strcmp(block.dentry[i].fname, filename) == 0) {
+            printf("Found file at index %d, inode number: %d\n", i, block.dentry[i].inum);
+            return block.dentry[i].inum;
+        }
+    }
+    printf("File not found in directory entries.\n");
+    return 0;  // File not found
+}
+
+
+int tfs_getsize(const char *filename) {
+    int inum = tfs_get_inumber(filename);
+    if (inum == 0) {
+        return -1;  // File not found
+    }
+
+    union tfs_block block;
+    disk_read(inum / INODES_PER_BLOCK + 1, block.data); // Using disk_read directly
+    struct tfs_inode *inode = &block.inode[inum % INODES_PER_BLOCK];
+
+    return inode->size;
+}
+
+int tfs_read(int inumber, char *data, int length, int offset) {
+    // Ensure the inode number is valid
+    if (inumber <= 0 || inumber >= NUM_INODES) {
+        return 0;  // Invalid inode number
+    }
+
+    // Calculate which block contains this inode
+    int inode_block_num = inumber / INODES_PER_BLOCK + 1;
+    int inode_index = inumber % INODES_PER_BLOCK;
+
+    // Read the block containing the inode
+    union tfs_block inode_block;
+    disk_read(inode_block_num, inode_block.data);
+    struct tfs_inode *inode = &inode_block.inode[inode_index];
+
+    // Check if the starting offset is beyond the end of the file
+    if (offset >= inode->size) {
+        return 0;  // Offset is outside the bounds of the file data
+    }
+
+    // Calculate the number of bytes that can actually be read
+    int bytes_to_read = (offset + length > inode->size) ? inode->size - offset : length;
+
+    // Initialize the number of bytes actually read
+    int bytes_read = 0;
+
+    // Read data from direct blocks
+    while (bytes_to_read > 0 && bytes_read < length) {
+        int block_num = inode->direct[(offset + bytes_read) / DISK_BLOCK_SIZE];
+        int block_offset = (offset + bytes_read) % DISK_BLOCK_SIZE;
+        int size_to_read = MIN(DISK_BLOCK_SIZE - block_offset, bytes_to_read);
+
+        // Read the data block
+        union tfs_block data_block;
+        disk_read(block_num, data_block.data);
+
+        // Copy data to the provided buffer
+        memcpy(data + bytes_read, data_block.data + block_offset, size_to_read);
+
+        // Update counters
+        bytes_read += size_to_read;
+        bytes_to_read -= size_to_read;
+    }
+
+    // Return the number of bytes actually read
+    return bytes_read;
+}
+
